@@ -6,7 +6,12 @@ answers -- with the previous session's bars -- so a missing answer is a failed r
 holiday: kis_scan._get swallows connect timeouts and returns None, which intraday_bars used to
 flatten into [] and read as CLOSED (2026-10-01 09:30 skipped the whole review that way).
 A failed probe is retried; if it never answers the run proceeds, because a wrongly skipped run
-is silent while a wrongly started one fails loudly in the next step."""
+is silent while a wrongly started one fails loudly in the next step.
+
+Some sessions open at 10:00 (CSAT day, first session of the year). At 09:30 such a day looks
+exactly like a holiday, so an empty answer before 10:05 waits and asks again instead of
+skipping (2026-11-19 lost both the review and the scan). Once the late open is seen, the run
+is held until the exit window has closed, because the review scores that window."""
 import sys, os, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                 ".claude", "skills", "gapbet"))
@@ -14,39 +19,58 @@ import kis_scan as K
 
 PROBES = 3
 RETRY_SEC = 60
+LATE_OPEN_SEEN = "1005"      # a 10:00 open has printed bars by now
 
 
-def probe(cfg, tok, date):
-    """Bars on `date` between 09:00 and 09:30, or None when KIS gave no answer."""
-    rows = K._get(cfg, tok, "/uapi/domestic-stock/v1/quotations/inquire-time-dailychartprice",
-                  {"FID_ETC_CLS_CODE": "", "FID_COND_MRKT_DIV_CODE": "J",
-                   "FID_INPUT_ISCD": "069500", "FID_INPUT_HOUR_1": "093000",
-                   "FID_INPUT_DATE_1": date, "FID_PW_DATA_INCU_YN": "Y",
-                   "FID_FAKE_TICK_INCU_YN": "N"}, "FHKST03010230", out_key="output2")
-    if rows is None:
-        return None
-    seen = {}
-    K._collect_bars(rows, "0900", "0930", date, seen)
-    return len(seen)
+def decide(opened, now):
+    """('open' | 'closed' | 'wait', HHMM to wait for) from a session_open() answer."""
+    if not opened:
+        return ("wait", LATE_OPEN_SEEN) if now < LATE_OPEN_SEEN else ("closed", None)
+    end = K.window_end(opened)
+    if end > K.window_end(None) and now <= end:
+        return "wait", end[:2] + "%02d" % (int(end[2:]) + 1)
+    return "open", None
 
 
-date = (sys.argv[1] if len(sys.argv) > 1 else time.strftime("%Y-%m-%d")).replace("-", "")
-cfg = K._load_cfg()
-tok = K._get_token(cfg) if cfg else None
-if not tok:
-    print("UNKNOWN: no KIS credentials -- treating as open")
-    sys.exit(0)                       # never skip a run because auth broke
-for i in range(PROBES):
-    try:
-        n = probe(cfg, tok, date)
-    except Exception as e:
-        print(f"probe {i + 1}: {e}")
-        n = None
-    if n is not None:
-        print(f"{'OPEN' if n else 'CLOSED'}: {n} bars")
-        sys.exit(0 if n else 1)
-    if i + 1 < PROBES:
-        print(f"probe {i + 1}: no answer from KIS -- retrying in {RETRY_SEC}s")
-        time.sleep(RETRY_SEC)
-print(f"UNKNOWN: no answer after {PROBES} probes -- treating as open")
-sys.exit(0)
+def run(probe, now, sleep):
+    """Exit code for the wrappers. probe() -> session_open() answer, now() -> HHMM."""
+    failed = 0
+    while True:
+        try:
+            opened = probe()
+        except Exception as e:
+            print(f"probe: {e}", flush=True)
+            opened = None
+        if opened is None:
+            failed += 1
+            if failed >= PROBES:
+                print(f"UNKNOWN: no answer after {PROBES} probes -- treating as open")
+                return 0
+            print(f"probe {failed}: no answer from KIS -- retrying in {RETRY_SEC}s", flush=True)
+            sleep(RETRY_SEC)
+            continue
+        failed = 0
+        verdict, until = decide(opened, now())
+        if verdict == "wait":
+            print(f"open={opened or 'none yet'} -- waiting until {until}", flush=True)
+            sleep(max(K._hhmm(until) - K._hhmm(now()), 1) * 60)
+            continue
+        print(f"{verdict.upper()}: first bar {opened or 'none'}")
+        return 0 if verdict == "open" else 1
+
+
+def main():
+    today = time.strftime("%Y%m%d")
+    date = (sys.argv[1] if len(sys.argv) > 1 else today).replace("-", "")
+    cfg = K._load_cfg()
+    tok = K._get_token(cfg) if cfg else None
+    if not tok:
+        print("UNKNOWN: no KIS credentials -- treating as open")
+        return 0                      # never skip a run because auth broke
+    # A past date is final, so it is judged as if the day were over.
+    now = (lambda: time.strftime("%H%M")) if date == today else (lambda: "2359")
+    return run(lambda: K.session_open(cfg, tok, date), now, time.sleep)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
